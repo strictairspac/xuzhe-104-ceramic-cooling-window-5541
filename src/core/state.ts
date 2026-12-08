@@ -1,9 +1,26 @@
+import { readState, writeState, readArchiveJournal, writeArchiveJournal, pruneArchiveJournal } from './storage'
+import type { ArchiveJournalEntry } from './storage'
 import { fields, seedRecords } from '../domain/records'
 import { controls } from '../domain/controls'
-import { readState, writeState } from './storage'
 import { evaluate } from '../domain/analysis'
 import { validateFields } from './validation'
+import {
+  parseArchive,
+  buildArchive,
+  mergeCategory,
+  fingerprint,
+  CATEGORY_LABELS,
+  ArchiveImportError,
+  allCategoriesSelected,
+} from './archive'
+import type { ArchiveCategory, ArchiveSelection, ImportProgress, ImportReport, ClassroomArchive } from './archive'
 import type { Item, Parameters, Role, Snapshot, State } from './types'
+
+const IMPORT_CHUNK = 40
+
+function yieldToBrowser() {
+  return new Promise<void>(resolve => setTimeout(resolve, 0))
+}
 
 export function createWorkspace() {
   let current: State = readState() ?? { items: structuredClone(seedRecords), runs: [], handoffs: [], role: 'operator' }
@@ -65,6 +82,119 @@ export function createWorkspace() {
       if (current.handoffs.some(handoff => handoff.runId === runId)) return '这份记录已签发。'
       const handoffs = [{ runId, at: new Date().toISOString(), note: note.trim() }, ...current.handoffs]
       return commit({ ...current, handoffs })
+    },
+    /** 把当前三类记录打包成课堂档案；selection 可只导出其中一部分。 */
+    exportArchive(selection: ArchiveSelection = allCategoriesSelected()): ClassroomArchive {
+      return buildArchive(current, selection)
+    },
+    /**
+     * 导入课堂档案。分类别、分块提交并写断点台账：
+     *  - 同一档案文本（指纹相同）中断后再次导入，会识别未完成台账并继续；
+     *  - 合并按稳定 ID 跳过本机已有记录，本机凭证与其演算依据不会被替换；
+     *  - 重复导入同一份档案时所有标识均已存在，三类记录零新增。
+     */
+    async importArchiveText(
+      raw: string,
+      fileName = '',
+      onProgress?: (progress: ImportProgress) => void,
+    ): Promise<ImportReport> {
+      if (current.role === 'reader') {
+        throw new ArchiveImportError('当前身份为访客，不能导入课堂档案，请切换到录入员或复核员。')
+      }
+
+      const parsed = parseArchive(raw)
+      const archive = parsed.archive
+      const digest = fingerprint(raw)
+      const journal = readArchiveJournal()
+      const prior = journal[digest]
+      const resumed = Boolean(prior && prior.status !== 'done')
+      const startedAt = prior?.startedAt ?? new Date().toISOString()
+
+      const entry: ArchiveJournalEntry = {
+        digest,
+        archiveId: archive.archiveId,
+        fileName,
+        status: 'running',
+        stage: 'parse',
+        startedAt,
+        updatedAt: new Date().toISOString(),
+        resumed,
+      }
+      journal[digest] = entry
+      writeArchiveJournal(journal)
+      onProgress?.({ phase: 'parse', label: '正在读取档案', done: 0, total: 0 })
+
+      const added: Record<ArchiveCategory, number> = { readings: 0, calculations: 0, vouchers: 0 }
+      const skipped: Record<ArchiveCategory, number> = { readings: 0, calculations: 0, vouchers: 0 }
+      const categories: ArchiveCategory[] = ['readings', 'calculations', 'vouchers']
+
+      try {
+        for (const category of categories) {
+          const entries = archive[category]
+          entry.stage = category
+          for (let offset = 0; offset < entries.length; offset += IMPORT_CHUNK) {
+            const chunk = entries.slice(offset, offset + IMPORT_CHUNK)
+            const outcome = mergeCategory(current, category, chunk)
+            if (outcome.added.length) {
+              const error = commit(outcome.state)
+              if (error) throw new ArchiveImportError(error)
+            }
+            added[category] += outcome.added.length
+            skipped[category] += outcome.skipped.length
+            entry.updatedAt = new Date().toISOString()
+            journal[digest] = { ...entry, added: { ...added }, skipped: { ...skipped } }
+            writeArchiveJournal(journal)
+            onProgress?.({
+              phase: category,
+              label: '正在导入' + CATEGORY_LABELS[category],
+              done: Math.min(offset + chunk.length, entries.length),
+              total: entries.length,
+            })
+            await yieldToBrowser()
+          }
+          onProgress?.({ phase: category, label: CATEGORY_LABELS[category], done: entries.length, total: entries.length })
+        }
+
+        const orphanVouchers = current.handoffs.filter(
+          handoff => !current.runs.some(run => run.id === handoff.runId),
+        ).length
+        const report: ImportReport = {
+          digest,
+          archiveId: archive.archiveId,
+          fileName,
+          resumed,
+          invalid: parsed.invalid,
+          added,
+          skipped,
+          total: { ...archive.counts },
+          orphanVouchers,
+          finishedAt: new Date().toISOString(),
+        }
+        journal[digest] = {
+          ...entry,
+          status: 'done',
+          stage: 'done',
+          updatedAt: new Date().toISOString(),
+          added: { ...added },
+          skipped: { ...skipped },
+        }
+        writeArchiveJournal(pruneArchiveJournal(journal))
+        onProgress?.({ phase: 'done', label: '导入完成', done: 1, total: 1 })
+        return report
+      } catch (error) {
+        journal[digest] = {
+          ...entry,
+          status: 'failed',
+          updatedAt: new Date().toISOString(),
+          error: error instanceof Error ? error.message : String(error),
+        }
+        writeArchiveJournal(journal)
+        throw error
+      }
+    },
+    /** 查看是否存在未完成的导入台账（页面刷新后提示重新选择同一档案）。 */
+    pendingArchiveImports() {
+      return Object.values(readArchiveJournal()).filter(entry => entry.status !== 'done')
     },
   }
 }

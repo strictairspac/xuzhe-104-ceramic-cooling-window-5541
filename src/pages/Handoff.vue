@@ -5,6 +5,7 @@ import { meta, rowTime } from '../core/workspace'
 import { useWorkspace, workspace } from '../store'
 import ResultPanel from '../components/ResultPanel.vue'
 import SectionHead from '../components/SectionHead.vue'
+import ArchivePanel from '../components/ArchivePanel.vue'
 
 const app = useWorkspace()
 const selected = ref('')
@@ -44,5 +45,6 @@ function choose(id: string) {
       <ResultPanel :result="run.result" />
     </div>
     <section v-else class="empty">暂无结果。<RouterLink class="app-link" to="/workbench">前往{{ meta.modules[2] }}</RouterLink></section>
+    <ArchivePanel class="handoff-archive" />
   </main>
 </template>
